@@ -62,6 +62,14 @@ def _open_rows():
     return _read_rows(TRACK_LOWPOS_PATH)
 
 
+def load_open_picks():
+    """未结清的低位触发持仓（供 monitor.py 盘中监控用）。
+    2026-10-30 新增：此前盘中监控只读趋势+短线两池，本台账持有中票完全没有被监控。"""
+    check_and_init()
+    rows = _read_rows(TRACK_LOWPOS_PATH)
+    return [r for r in rows if r["状态"] in OPEN_STATUS]
+
+
 def _fired_date_from_watch(code):
     """反推该票首次「已触发」落盘日（watch_history 最早 已触发=1 的行）。
     存量已触发票（如中国电影 09-08 触发）回补台账时，触发日必须用真实触发日，

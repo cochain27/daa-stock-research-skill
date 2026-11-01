@@ -6,6 +6,7 @@
 """
 import numpy as np
 import pandas as pd
+from pathlib import Path
 from fetch_data import (get_market_snapshot, get_industry_boards,
                         get_stock_hist, get_stock_info, get_stock_fund_flow,
                         get_realtime_quotes, get_industry_of, get_zt_pool_cached,
@@ -1211,6 +1212,46 @@ def low_pos_watch(snapshot=None, top_n=3, exclude_codes=None):
 
 # ============ 右侧趋势通道：pick_trend_stocks()（2026-09-05 双策略分立） ============
 
+_KLINE_DIR = Path(__file__).resolve().parent.parent / "data" / "klines"
+
+
+def _patch_today_bar(hist, code):
+    """把本地 data/klines 里 T 日的 K 线行补到接口 hist 末尾（2026-10-30）。
+
+    东财/新浪日K在盘中及收盘后仍常只到 T-1，而趋势判定要同时用 T 日实时涨幅
+    （条件5）和基于历史K线的 pos60/量能/均线，日期基准必须一致。
+
+    规则：仅当本地末行日期 **严格晚于** hist 末行时才追加；本地数据也不存在该日
+    就原样返回（不伪造 K 线）。缓存由 warm_start_entry._ensure_klines_fresh 与
+    复盘 A3 幂等追加，收盘后链路可信。
+    """
+    try:
+        sym = ("sh" if code.startswith(("6", "9")) else "sz") + code
+        p = _KLINE_DIR / f"{sym}.csv"
+        if not p.exists():
+            return hist
+        loc = pd.read_csv(p)
+        if loc.empty or "date" not in loc.columns:
+            return hist
+        loc["date"] = pd.to_datetime(loc["date"], errors="coerce")
+        loc = loc.dropna(subset=["date"])
+        if loc.empty:
+            return hist
+        last_loc = loc.iloc[-1]
+        last_api = pd.Timestamp(hist["日期"].iloc[-1])
+        if last_loc["date"] <= last_api:
+            return hist
+        row = {
+            "日期": last_loc["date"], "开盘": float(last_loc["open"]),
+            "收盘": float(last_loc["last"]), "最高": float(last_loc["high"]),
+            "最低": float(last_loc["low"]), "成交量": float(last_loc["volume"]),
+            "成交额": float(last_loc.get("amount", 0) or 0),
+            "换手率": np.nan, "涨跌幅": np.nan,
+        }
+        return pd.concat([hist, pd.DataFrame([row])], ignore_index=True)
+    except Exception:
+        return hist
+
 def pick_trend_stocks(snapshot=None, boards=None, n=2, exclude_codes=None):
     """右侧趋势选股：专门识别横盘很久底部放量、突破平台的右侧确认票。
     定位：中等市值/大盘股，60日低位，横盘整理后放量突破，MA/MACD/RSI共振确认。
@@ -1276,6 +1317,16 @@ def pick_trend_stocks(snapshot=None, boards=None, n=2, exclude_codes=None):
             hist = get_stock_hist(code, days=90)
             if hist is None or len(hist) < 60:
                 continue
+            # 2026-10-30 修复（趋势池「修好又空仓」第二根因）：
+            # 东财/新浪日K在盘中及收盘后一段时间仍只到 T-1，而本函数用 T 日实时
+            # 「涨跌幅」当条件5、用 T-1 收盘算 pos60/量能/均线，两套日期基准错位：
+            # 当日真正放量突破的票，T-1 那天既没突破也没放量 → 量能与 pos60 双双
+            # 淘汰，条件5 只有用 T 日涨幅才可能命中，组合上永远无解。
+            # 实测 10-30：全池 600754 锦江酒店、000858 五粮液 已突破，本地缓存
+            # 也已有 T 日行，但 get_stock_hist 末行仍是 10-29 → 返回 []。
+            # 修法：用本地 data/klines 缓存把 T 日行补进 hist（缓存缺该日则跳过，
+            # 不伪造），使技术指标与当日涨幅同基准。
+            hist = _patch_today_bar(hist, code)
             ind = _tech_indicators(hist)
             last = ind.iloc[-1]
             close = float(last["收盘"])

@@ -177,15 +177,18 @@ def main():
                                        "问题": f"{dcol}={d} 价{px}越界[{lo},{hi}]"})
 
     # ---------- 6. 重复登记 ----------
+    # 口径（2026-10-30 修）：同代码同建仓日**且同了结日**才算重复。
+    # 分批止盈（+15% 减半 / +25% 清仓 / 余仓破MA5）天然产生同建仓日多笔行，
+    # 了结日与了结价都不同，属正常拆分成交，不是重复录入。
     dups = []
     p = DATA / "虚拟交易.csv"
     if p.exists():
         df = pd.read_csv(p, encoding="utf-8-sig", dtype={"代码": str})
         df["代码"] = df["代码"].astype(str).map(norm_code)
-        dd = df[df.duplicated(subset=["代码", "虚拟建仓日"], keep=False)]
+        dd = df[df.duplicated(subset=["代码", "虚拟建仓日", "虚拟了结日"], keep=False)]
         for _, r in dd.iterrows():
             dups.append({"代码": r["代码"], "名称": r.get("名称", ""),
-                         "建仓日": r["虚拟建仓日"]})
+                         "建仓日": r["虚拟建仓日"], "了结日": r["虚拟了结日"]})
 
     # ---------- 输出 ----------
     # P0 = 会让今日/本周统计口径直接失真的问题：近期缺日、台账取价越界/无K线、

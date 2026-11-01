@@ -52,12 +52,15 @@ def run_monitor():
     today_state = state.setdefault(today, {})
 
     # 加载台账中未结清的推荐股（今日推荐 + 历史仍在跟踪池）
-    try:
-        from trend_tracker import load_open_picks as _trend_open
-        from short_tracker import load_open_picks as _short_open
-        open_picks = _trend_open() + _short_open()
-    except Exception:
-        open_picks = []
+    # 2026-10-30 修复：原仅趋势+短线双池，低位触发台账（第 3 台账）持有中票完全没被监控。
+    # 三池各自独立 try，任一模块异常不影响其余池。
+    open_picks = []
+    for _mod in ("trend_tracker", "short_tracker", "low_pos_tracker"):
+        try:
+            _m = __import__(_mod)
+            open_picks += _m.load_open_picks()
+        except Exception:
+            pass
 
     # 合并代码：今日推荐优先用 today_picks 的 buy 数据；台账补充历史跟踪股
     track_map = {}
@@ -110,7 +113,7 @@ def run_monitor():
         # 与 short_tracker.update_track / daily_report 发报前刷新一致 —— 此前台账静态止损
         # （-4% 时代写入）与盘中动态止损（-5.5%）不一致：监控报 47.32，台账 46.54。
         # 止盈档位读台账字段（update_track 的 +5% 减半 + 移动止损 MA10 清仓），展期票直接用台账止盈。
-        from config import SHORT_STOP_LOSS
+        from config import SHORT_STOP_LOSS, LOW_POS_ENTRY_FIRED_STOP
         checks = []
         stop = None
         tp1 = _f(b.get("止盈1"))
@@ -120,19 +123,26 @@ def run_monitor():
         tag = info.get("策略标签", "波段")
         if tag == "短线" and base and base > 0:
             stop = round(base * (1 + SHORT_STOP_LOSS), 2)   # 统一 -5.5%（覆盖台账旧值）
+        elif tag == "低位触发" and base and base > 0:
+            # 2026-10-30：低位触发止损口径统一为 LOW_POS_ENTRY_FIRED_STOP（-8%，相对触发价），
+            # 与 low_pos_tracker.update_track 一致。台账静态止损列存的是蓄势期旧值（约 -10%），口径不同。
+            stop = round(base * (1 + LOW_POS_ENTRY_FIRED_STOP), 2)
         else:
             stop = _f(b.get("止损价"))
 
-        tag_icon = "⚡短线" if tag == "短线" else ("🟢展期" if extended else "📈波段")
+        tag_icon = ("⚡短线" if tag == "短线"
+                    else "🔻低位" if tag == "低位触发"
+                    else ("🟢展期" if extended else "📈波段"))
         if stop and price <= stop:
             checks.append(("止损", f"⛔ 跟踪池 {name}({code}) {tag_icon} 现价{price} 跌破止损{stop}，移除跟踪"))
         # 止盈2告警：短线策略 2026-09-20「新出场」固化后无 +8% 清仓档（台账旧值不再触发），
-        # 仅展期/波段票保留
+        # 仅展期/波段/低位触发票保留
         if tp2 and price >= tp2 and tag != "短线":
-            pct = "+15%" if extended else "+10%"
+            pct = "+25%" if tag == "低位触发" else ("+15%" if extended else "+10%")
             checks.append(("止盈2", f"💰 跟踪池 {name}({code}) {tag_icon} 现价{price} 达止盈2 {tp2}（{pct}），清仓移除"))
         if tp1 and price >= tp1:
-            pct = "+10%" if extended else ("+5%" if tag == "短线" else "+6%")
+            pct = ("+15%" if tag == "低位触发"
+                   else "+10%" if extended else ("+5%" if tag == "短线" else "+6%"))
             checks.append(("止盈1", f"💰 跟踪池 {name}({code}) {tag_icon} 现价{price} 达止盈1 {tp1}（{pct}），建议减半"))
 
         lo, hi = None, None
@@ -149,7 +159,8 @@ def run_monitor():
                 pass
         if breakout and price >= breakout:
             checks.append(("突破买点", f"🔥 跟踪池 {name}({code}) 现价{price} 突破买点{breakout}，可按计划介入"))
-        if lo and hi and lo <= price <= hi:
+        # 低位触发票=已虚拟建仓，回踩买区不应再提示「进入买区」（建仓动作已完成，只会造成噪音）
+        if lo and hi and lo <= price <= hi and tag != "低位触发":
             checks.append(("进入买区", f"🎯 跟踪池 {name}({code}) 现价{price} 进入建议买区 {rng}，可挂单"))
 
         for level, msg in checks:

@@ -140,9 +140,14 @@ def generate_full_report(temp, details, pos_advice, boards, picks, rps_rows=None
         lines.append("")
 
     # 推荐个股（分池列出：右侧趋势池 / 短线激进池 / 温和放量初动池；编号连续）
-    lines.append(f"## 03 · 推荐个股（{len(picks)}只）\n")
-    if not picks:
+    # 2026-10-30 修复：标题只数 picks(趋势+短线)，把同段渲染的初动候选漏在计数外 →
+    #   出现「推荐个股(0只) + 今日无合格推荐」却紧接着列出 2 只初动候选的自相矛盾版面。
+    _warm_n = len(warm_picks or [])
+    lines.append(f"## 03 · 推荐个股（{len(picks) + _warm_n}只）\n")
+    if not picks and not _warm_n:
         lines.append("> ⚠️ **今日无合格推荐**：涨停剔除+行业去重后无达标标的，建议空仓观望或等待回调\n")
+    elif not picks:
+        lines.append(f"> 趋势/短线通道今日无票（闸门休战或未达标），仅初动池 {_warm_n} 只候选，见下方分池\n")
     else:
         # 质量评估提示（波段通道用 pick_quality；短线通道独立判断）
         band_healthy, band_q = pick_quality(band_list, min_score=60)

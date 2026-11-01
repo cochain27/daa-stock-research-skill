@@ -103,6 +103,75 @@ def _record_industry_heat(industry_df, today):
     return path
 
 
+def _merge_heat_rows(day, df):
+    """把 df(板块名称, 涨跌幅) 合并进 industry_heat.csv 的 day 行，返回 {板块: 涨跌幅}。
+
+    合并而非整日覆盖：部分板块抓取失败时保留当日已有行，避免把完整快照削成残缺版。
+    2026-10-29 抽出为独立函数，供收盘快照路径与K线回退路径共用。
+    """
+    import csv as _csv
+    merged = {}
+    if INDUSTRY_HEAT_FILE.exists():
+        with INDUSTRY_HEAT_FILE.open(encoding="utf-8") as f:
+            for r in _csv.DictReader(f):
+                if r.get("日期") == day and r.get("板块"):
+                    merged[r["板块"]] = r["涨跌幅"]
+    for _, r in df.iterrows():
+        name = str(r.get("板块名称", "")).strip()
+        val = pd.to_numeric(r.get("涨跌幅"), errors="coerce")
+        if name and pd.notna(val):
+            merged[name] = f"{float(val):.2f}"
+    rows = []
+    if INDUSTRY_HEAT_FILE.exists():
+        with INDUSTRY_HEAT_FILE.open(encoding="utf-8") as f:
+            rows = [r for r in _csv.DictReader(f) if r.get("日期") != day]
+    for name, pct in merged.items():
+        rows.append({"日期": day, "板块": name, "涨跌幅": pct})
+    rows.sort(key=lambda x: (x["日期"], x["板块"]))
+    with INDUSTRY_HEAT_FILE.open("w", newline="", encoding="utf-8") as f:
+        w = _csv.DictWriter(f, fieldnames=["日期", "板块", "涨跌幅"])
+        w.writeheader()
+        w.writerows(rows)
+    return merged
+
+
+def _heat_snapshot_ok(today):
+    """实时快照能否代表 today 的收盘涨跌幅（2026-10-29 新增守卫）。
+
+    仅当「today == 本机今日」且「已过 15:00 收盘」时，THS 实时快照才等于收盘值。
+    历史补跑（today < 今日）、凌晨/盘中跑一律不用快照，否则会把盘中价或别的
+    交易日的值贴到 today 名下。
+    """
+    from datetime import datetime as _dt
+    now = _dt.now()
+    return str(today) == now.strftime("%Y-%m-%d") and (now.hour, now.minute) >= (15, 0)
+
+
+def _fetch_heat_snapshot(today):
+    """THS 90 板块当日收盘快照（一次请求拿全 90 条，比逐板块拉K线快 30 倍）。
+
+    2026-10-29 修复「收盘复盘落盘的是前一交易日」：原实现走板块指数K线，
+    THS 指数日K在 15:15 前后尚未更新，`valid[-1]` 落回前一交易日 → 当日静默缺失
+    （10-28 复盘实际写的是 10-27 的 90 条）。快照接口在 15:00 收盘后即为收盘值。
+    失败返回 None，由调用方回退 K 线路径。
+    """
+    if not _heat_snapshot_ok(today):
+        return None
+    try:
+        import akshare as ak
+        df = ak.stock_board_industry_summary_ths()
+    except Exception as e:
+        print(f"[板块热度] 快照获取失败 {type(e).__name__} {e}")
+        return None
+    if df is None or df.empty or "板块" not in df.columns or "涨跌幅" not in df.columns:
+        return None
+    out = pd.DataFrame({
+        "板块名称": df["板块"].astype(str).str.strip(),
+        "涨跌幅": pd.to_numeric(df["涨跌幅"], errors="coerce"),
+    }).dropna(subset=["涨跌幅"])
+    return out if not out.empty else None
+
+
 def _refresh_heat_today(today):
     """刷新最近交易日同花顺90板块热度 → data/industry_heat.csv（增量合并）。
 
@@ -111,6 +180,9 @@ def _refresh_heat_today(today):
     导致排行失真。today 可传实际交易日；若 today 无K线数据（凌晨/盘中跑，
     或传了未来日期），自动落到「最后一个有数据的交易日」（≤today）。
     返回当日 df(板块名称,涨跌幅)；失败或无数据返回 None。
+
+    2026-10-29：收盘后优先走实时快照（`_fetch_heat_snapshot`），避免指数日K
+    滞后于收盘导致当日落盘缺失；快照不可用时回退原 K 线路径，历史补跑行为不变。
     """
     import csv as _csv
     try:
@@ -119,6 +191,14 @@ def _refresh_heat_today(today):
     except Exception as e:
         print(f"[板块热度] 导入失败 {e}")
         return None
+    snap = _fetch_heat_snapshot(today)
+    if snap is not None:
+        try:
+            _merge_heat_rows(today, snap)
+            print(f"[板块热度] THS收盘快照 {today} 写入 {len(snap)} 条")
+            return snap
+        except Exception as e:
+            print(f"[板块热度] 快照落盘失败 {e}，回退K线路径")
     try:
         boards = ak.stock_board_industry_name_ths()
         start = (pd.Timestamp(today) - pd.Timedelta(days=10)).strftime("%Y%m%d")
@@ -161,25 +241,8 @@ def _refresh_heat_today(today):
             return None
         # 写盘改为「合并覆盖」：先保留当日已有行，再用本次实测值覆盖同板块，
         # 避免部分板块抓取失败时把当日完整快照削成残缺版（原实现是整日先删后写）。
-        merged = {}
-        if INDUSTRY_HEAT_FILE.exists():
-            with INDUSTRY_HEAT_FILE.open(encoding="utf-8") as f:
-                for r in _csv.DictReader(f):
-                    if r.get("日期") == day and r.get("板块"):
-                        merged[r["板块"]] = r["涨跌幅"]
-        for name, pct in got[day].items():
-            merged[name] = f"{pct:.2f}"
-        rows = []
-        if INDUSTRY_HEAT_FILE.exists():
-            with INDUSTRY_HEAT_FILE.open(encoding="utf-8") as f:
-                rows = [r for r in _csv.DictReader(f) if r.get("日期") != day]
-        for name, pct in merged.items():
-            rows.append({"日期": day, "板块": name, "涨跌幅": pct})
-        rows.sort(key=lambda x: (x["日期"], x["板块"]))
-        with INDUSTRY_HEAT_FILE.open("w", newline="", encoding="utf-8") as f:
-            w = _csv.DictWriter(f, fieldnames=["日期", "板块", "涨跌幅"])
-            w.writeheader()
-            w.writerows(rows)
+        merged = _merge_heat_rows(day, pd.DataFrame(
+            [{"板块名称": n, "涨跌幅": p} for n, p in got[day].items()]))
         print(f"[板块热度] THS板块 {day} 刷新 {len(got[day])}/{len(boards)} 条（合并后 {len(merged)} 条）")
         return pd.DataFrame([{"板块名称": n, "涨跌幅": p} for n, p in got[day].items()])
     except Exception as e:
@@ -808,6 +871,14 @@ def run_close():
         heat_today = _refresh_heat_today(today)
     except Exception as e:
         print(f"[板块热度] 刷新异常 {e}")
+    # 2026-10-29 新增：概念热度刷新（机器人/AI算力等跨行业主题，行业口径识别不出）
+    concept_rows = []
+    try:
+        import concept_heat_tool as _ch
+        _ch.refresh(today, quiet=True)
+        concept_rows = _ch.mainline_concepts(today)
+    except Exception as e:
+        print(f"[概念热度] 刷新异常 {e}")
     if heat_today is not None and not heat_today.empty:
         ind = heat_today.copy()
         ind["涨跌幅"] = pd.to_numeric(ind.get("涨跌幅"), errors="coerce").fillna(0)
@@ -824,6 +895,16 @@ def run_close():
         bot = ind.sort_values("涨跌幅").head(3)
         lines.append("**领涨板块**：" + "、".join(top["板块名称"].astype(str).tolist()))
         lines.append("**领跌板块**：" + "、".join(bot["板块名称"].astype(str).tolist()))
+        lines.append("")
+
+    # 概念主线（跨行业主题：机器人/AI算力等，行业口径被拆散见不到）
+    # 2026-10-29 新增。只展示近 5 日上榜 ≥3 日（🔥主线）的概念。
+    if concept_rows:
+        seg = []
+        for name, rd, td, tp, cum in concept_rows[:6]:
+            tp_s = f"{float(tp):+.2f}%" if tp not in (None, "") else "—"
+            seg.append(f"{name}（{rd}/{td}日，今日{tp_s}，5日累计{cum:+.2f}%）")
+        lines.append("**🔥 概念主线（近5日涨幅榜前10上榜≥3日）**：" + "、".join(seg))
         lines.append("")
 
     # ===== 今日推荐股收盘表现追踪（双策略分池） =====

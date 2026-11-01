@@ -205,6 +205,11 @@ def main():
     args = ap.parse_args()
     end = datetime.strptime(args.end, "%Y-%m-%d").date()
     start = datetime.strptime(args.start, "%Y-%m-%d").date() if args.start else end - timedelta(days=7)
+    # 2026-10-30 修复（相邻两周重复计同一笔）：原窗口两端闭区间 [start, end]，
+    # 而 end 恰是上一周的 end → 周五了结的交易在上周报与本週报各被统计一次。
+    # 实证：金域医学 10-23 时间止损 -2.95%，10-23 周报与 10-30 周报都算了。
+    # 改为左开右闭 (start, end]：任何一笔结算事件在任意时间点只归属唯一一周。
+    w_lo = (start + timedelta(days=1)).isoformat() if not args.all else None
 
     # 1) 短线：虚拟交易.csv 已了结（台账为补充）
     trades = load_trades()
@@ -213,7 +218,7 @@ def main():
     if args.all:
         short_win = short_closed
     else:
-        short_win = [r for r in short_closed if start.isoformat() <= (r.get("虚拟了结日") or "") <= end.isoformat()]
+        short_win = [r for r in short_closed if w_lo <= (r.get("虚拟了结日") or "") <= end.isoformat()]
     short_ret = [_num(r.get("浮动盈亏%")) for r in short_win]
     short_ret = [x for x in short_ret if x is not None]
     sn, swr, savg, spl = stats_of(short_ret)
@@ -223,7 +228,7 @@ def main():
     if args.all:
         trend_win = trend_ledger
     else:
-        trend_win = [r for r in trend_ledger if start.isoformat() <= (r.get("最后更新") or r.get("虚拟了结日") or "")[:10] <= end.isoformat()]
+        trend_win = [r for r in trend_ledger if w_lo <= (r.get("最后更新") or r.get("虚拟了结日") or "")[:10] <= end.isoformat()]
     trend_ret = [_num(r.get("最高收益%")) for r in trend_win]
     trend_ret = [x for x in trend_ret if x is not None]
     tn, twr, tavg, tpl = stats_of(trend_ret)
@@ -233,14 +238,34 @@ def main():
     #     导致周度汇总低估。口径：已了结按 了结收益；持仓按 最新收盘 浮动。
     low_rows = load_ledger_all("低位触发")
     low_closed, low_hold = [], []
-    for r in low_rows:
-        fired = (r.get("触发日") or r.get("虚拟建仓日") or "")[:10]
-        if fired and not (start.isoformat() <= fired <= end.isoformat()):
+    # 2026-10-30 修复（明细漏票）：原实现按**触发日**过滤，但本节要回答的是
+    # 「本周结算了哪些票」。海正(10-19触发)/金发(10-20)/通源(10-22)/昂利康(10-20)
+    # 都是本周了结、触发日却在窗口外 → 只剩航天电子 1 行，而统计表按结算日算出
+    # 4 笔，明细与汇总自相矛盾。改为：已了结按「最后更新(=了结日)」落在窗口，
+    # 持仓按触发日落在窗口（本周新建仓的持有票），两条口径各归其位。
+    _settled_this_week = set()
+    for _t in trades:
+        if (_t.get("策略标签") or "").strip() != "低位触发":
             continue
+        _ed = (_t.get("虚拟了结日") or "")[:10]
+        if _ed and (_ed > (w_lo or "") and _ed <= end.isoformat()):
+            _settled_this_week.add(str(_t.get("代码", "")).strip().zfill(6))
+    for r in low_rows:
         st = (r.get("状态") or "").strip()
-        if (r.get("虚拟建仓状态") or "").strip() == "已了结" or st in CLOSED_STATES:
+        is_closed = (r.get("虚拟建仓状态") or "").strip() == "已了结" or st in CLOSED_STATES
+        code6 = str(r.get("代码", "")).strip().zfill(6)
+        if is_closed:
+            upd = (r.get("最后更新") or r.get("虚拟了结日") or "")[:10]
+            if not (upd and upd > (w_lo or "") and upd <= end.isoformat()):
+                continue
             low_closed.append(r)
         else:
+            fired = (r.get("触发日") or r.get("虚拟建仓日") or "")[:10]
+            if code6 in _settled_this_week:
+                low_closed.append(r)   # 半仓已结算、余仓持有
+                continue
+            if fired and not (w_lo <= fired <= end.isoformat()):
+                continue
             low_hold.append(r)
     # 2026-10-23 修复：原口径用「最高收益%」(峰值) 当结算收益，把昂利康 +1.31% 的
     # 实际了结报成 +7.41%，系统性虚增该池表现。改为以「虚拟交易.csv」的真实了结为准：
@@ -251,7 +276,7 @@ def main():
         exit_day = (t.get("虚拟了结日") or "")[:10]
         if not exit_day:
             continue
-        if not args.all and not (start.isoformat() <= exit_day <= end.isoformat()):
+        if not args.all and not (w_lo <= exit_day <= end.isoformat()):
             continue
         ret = _num(t.get("浮动盈亏%"))
         if ret is None:
@@ -261,13 +286,18 @@ def main():
         low_events.append((ret, w))
     if low_events:
         _w = sum(w for _, w in low_events)
-        ln = len(low_events)   # 笔数=真实结算事件数；均值按剩余仓位加权
-        lwr = len([1 for r, w in low_events if r > 0]) / len(low_events) * 100
+        ln = _w   # 2026-10-30 修复：笔数改为「仓位当量」合计（半仓记 0.5 笔），
+                  # 原实现 ln=事件个数 却用加权和算均值，笔数/均值分母不一致 → 胜率与
+                  # 盈亏比都偏乐观（海正 +15.67% 半仓被当整笔计入胜率分子）。
+        lwr = sum(w for r, w in low_events if r > 0) / _w * 100 if _w else None
         lavg = sum(r * w for r, w in low_events) / _w if _w else None
-        _win = [r for r, w in low_events if r > 0]
-        _los = [r for r, w in low_events if r <= 0]
+        _win = [(r, w) for r, w in low_events if r > 0]
+        _los = [(r, w) for r, w in low_events if r <= 0]
         if _win and _los:
-            lpl = (sum(_win) / len(_win)) / abs(sum(_los) / len(_los))
+            _ww = sum(w for _, w in _win)
+            _lw = sum(w for _, w in _los)
+            lpl = ((sum(r * w for r, w in _win) / _ww) /
+                   abs(sum(r * w for r, w in _los) / _lw))
         else:
             lpl = None
     else:
@@ -278,7 +308,7 @@ def main():
     if args.all:
         sigs_win = sigs
     else:
-        sigs_win = [s for s in sigs if start.isoformat() <= s["信号日"] <= end.isoformat()]
+        sigs_win = [s for s in sigs if w_lo <= s["信号日"] <= end.isoformat()]
     wn, wwr, wavg, wpl, wdetail = 0, None, None, None, []
     name_of = {s["代码"]: s["名称"] for s in sigs}
     for s in sigs_win:
@@ -296,7 +326,7 @@ def main():
     out = PUSH / f"策略周报_{end.isoformat()}.md"
     L = []
     L.append(f"# 📊 策略周报 {end.isoformat()}")
-    L.append(f"\n> 统计窗口：{start.isoformat()} ~ {end.isoformat()}（{'全量' if args.all else '近7个自然日'}）｜生成：{datetime.now():%Y-%m-%d %H:%M}")
+    L.append(f"\n> 统计窗口：{w_lo or start.isoformat()} ~ {end.isoformat()}（{'全量' if args.all else '左开右闭，周与周不重叠'}）｜生成：{datetime.now():%Y-%m-%d %H:%M}")
     L.append("> 口径：短线/趋势=已了结结算（虚拟盘+台账）；初动=信号级本地K线T+5重放（V2规则，近似口径）。基线见 docs/策略台账_2026-09-20.md。")
     L.append("\n## 一、四池周度表现 vs 基线\n")
     L.append("| 池 | 本周笔数 | 胜率 | 均值 | 盈亏比 | 基线(胜率/均值/盈亏比) | 判定 |")
@@ -323,7 +353,12 @@ def main():
     L.append(f"| 短线激进 | {sn} | {fmt_pct(swr)} | {fmt_pct(savg, 2)} | {('—' if spl is None else f'{spl:.2f}')} | {BASELINE['短线']['胜率%']}%/{BASELINE['短线']['均值%']}%/{BASELINE['短线']['盈亏比']} | {judge('短线', sn, swr, savg, spl, BASELINE['短线'])} |")
     L.append(f"| 右侧趋势 | {tn} | {fmt_pct(twr)} | {fmt_pct(tavg, 2)} | {('—' if tpl is None else f'{tpl:.2f}')} | {BASELINE['趋势']['胜率%']}%/{BASELINE['趋势']['均值%']}%/{BASELINE['趋势']['盈亏比']} | {judge('趋势', tn, twr, tavg, tpl, BASELINE['趋势'])} |")
     L.append(f"| 温和放量初动 | {wn} | {fmt_pct(wwr)} | {fmt_pct(wavg, 2)} | {('—' if wpl is None else f'{wpl:.2f}')} | {BASELINE['初动']['胜率%']}%/{BASELINE['初动']['均值%']}%/{BASELINE['初动']['盈亏比']} | {judge('初动', wn, wwr, wavg, wpl, BASELINE['初动'])} |")
-    L.append(f"| 低位触发 | {ln} | {fmt_pct(lwr)} | {fmt_pct(lavg, 2)} | {('—' if lpl is None else f'{lpl:.2f}')} | 无基线（10-08 起实盘化，样本积累中） | {judge('低位', ln, lwr, lavg, lpl, {'胜率%': 50, '均值%': 0, '盈亏比': 1}) if ln >= 3 else '样本不足，仅报真实值'} |")
+    # 2026-10-30 修复：低位触发池 10-08 才实盘化，**没有回测基线**。
+    # 原实现硬编码 {'胜率%':50,'均值%':0,'盈亏比':1} 当"基线"并据此判"⚠️漂移"，
+    # 是拿拍脑袋阈值冒充基线——均值基线 0 会让任何正/负值都触发"漂移"（0 做分母
+    # 被跳过，胜率差 40-50 只差 10pp 也触发）。四池里三池有真基线，唯独此池必须
+    # 显式写"无基线/样本积累中"，不做漂移判定，避免与三池判定混为一谈。
+    L.append(f"| 低位触发 | {ln:g} | {fmt_pct(lwr)} | {fmt_pct(lavg, 2)} | {('—' if lpl is None else f'{lpl:.2f}')} | 无基线（10-08 起实盘化，样本积累中） | {'样本当量 '+format(ln,'g')+'，仅报真实值（无基线不判漂移）' if ln else '样本不足，仅报真实值'} |")
 
     L.append("\n## 二、本周已了结明细\n")
     if short_win:
@@ -427,11 +462,18 @@ def main():
     #   避免被历史周报的旧结论反复误读成"阈值过严/市场无标的"。
     if tn == 0:
         notes.append(
-            "**趋势池连续 0 出票已定性为筛选器 bug（非\"无合格标的\"，也非阈值过严）**："
-            "`pick_trend_stocks` 原 `cand = df.head(100)` 按**换手率**降序截断，而合格趋势票的换手率/成交额排名"
-            "普遍在 139~944 位，**100% 落在截断线外**，筛选器从未看到它们。已修：前置\"涨跌幅 2.5~8%\"粗筛 + "
-            "`TREND_SCAN_LIMIT` 100→400。离线全池重放 10-12~10-23 共 9 只合格（10-23 当天 5 只），"
-            "线上实跑 10-23 出票 2 只（300253 卫宁健康、300494 盛天网络）。")
+            "**趋势池 0 结算已定性为筛选器两根因，均已修（非\"无合格标的\"，也非阈值过严）**："
+            "① `cand = df.head(100)` 按**换手率**降序截断，合格趋势票排名 139~944 位，100% 在截断线外 → "
+            "已改前置\"涨跌幅 2.5~8%\"粗筛 + `TREND_SCAN_LIMIT` 100→400（2026-10-23）。"
+            "② **修①后仍连续空仓**，2026-10-30 查实第二根因：东财/新浪日K在收盘后仍只到 **T-1**，"
+            "而本函数用 T 日实时涨幅做条件5、用 T-1 收盘算 pos60/量能/均线 → 日期基准错位，当日真突破的票在 "
+            "T-1 那天既没突破也没放量，必然双杀。已加 `_patch_today_bar()`：用本地 `data/klines` 的 T 日行补齐 hist，"
+            "使指标与当日涨幅同基准。实测 10-30 修复前 `pick_trend_stocks` 返回 []，修复后重跑出 603027 千禾味业、"
+            "600763 通策医疗（均横盘突破+MA多头+MACD水上+放量2.4~2.6倍）。"
+            "③ **注意区分两种 0**：线上晨报趋势池为空也可能是 `trend_gate()` 温度闸门休战（今日温度 33<55 判\"低温期趋势期望为负\"），"
+            "属设计行为不是 bug；排查时先看闸门状态再怀疑筛选器。"
+            "→ **教训：\"截断漏票\"与\"T-1 K线错位\"是两个独立 bug，修一个不能推另一个也已修好；"
+            "而\"闸门休战\"是第三种 0，三者不可混为一谈。**")
     if wn < 3:
         notes.append(f"初动池窗口信号 {wn} 条（T+5 未走完的不计结算）；初动是 09-20 才升级的正式策略，样本积累中。")
     if wpl is not None and wpl > 4:
