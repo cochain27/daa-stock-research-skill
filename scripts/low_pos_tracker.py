@@ -102,6 +102,17 @@ def register_fired(fired_rows, today=None):
         return 0
     rows = _read_rows(TRACK_LOWPOS_PATH)
     open_codes = {r["代码"] for r in rows if r["状态"] in OPEN_STATUS}
+    # 2026-11-06 P0 修复（重复入账二道防线）：已存在 (代码, 触发日) 的台账行不再重复登记。
+    #   第一道防线在 close_review._track_watch_pool 的段级剔除（已失效段不参与判定）；
+    #   这里兜底，防盗的是「同一入池段被多次判定为首次触发」的其他路径。
+    #   仅按代码去重不够——同一票失效后重新入池、以新触发价新开一段是**合法**的，
+    #   真正的重复是 (代码, 触发日) 完全相同却出现两行（通源石油 300164/2026-10-22 曾两笔）。
+    _seen_keys = set()
+    for r in rows:
+        _c = str(r.get("代码", "")).strip()
+        _d = str(r.get("触发日") or r.get("虚拟建仓日") or "").strip()
+        if _c and _d:
+            _seen_keys.add((_c, _d))
     added = 0
     for fr in fired_rows:
         code = str(fr.get("code", ""))
@@ -118,6 +129,10 @@ def register_fired(fired_rows, today=None):
             continue
         fired_day = (fr.get("first_fired_date") or _fired_date_from_watch(code)
                      or fr.get("first_date") or today)
+        if (code, str(fired_day).strip()) in _seen_keys:
+            print(f"[低位触发台账] 跳过重复登记 {code} 触发日{fired_day}（该段已存在）")
+            continue
+        _seen_keys.add((code, str(fired_day).strip()))
         base = tp
         stop = fr.get("止损价") or round(tp * (1 + abs(STOP)), 2)
         rows.append({

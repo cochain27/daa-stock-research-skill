@@ -102,7 +102,36 @@ def main():
                 break
 
     # ---------- 2. 交易日基准 = 覆盖 >90% 票的日期 ----------
+    # 2026-11-06 P0 修复（整日缺失掩护）：原设计用「覆盖>90%」自证基准日，
+    #   一旦某交易日只有不到 90% 的票有数据，该日直接被踢出基准 → 所有票都
+    #   "不缺失"，体检全绿。实测 2026-11-04 深市 616 只票缺行（覆盖率 56.5%），
+    #   全天被排除出 goal，P0 显示 0，而当天连收盘复盘都没产出 → 整整一个
+    #   交易日在统计里消失。现改为「双源基准」：
+    #     ① 覆盖率 >90% 的日期（原有，反映实际数据密度）
+    #     ② 交易日历判定的交易日（独立于数据，不能自证）
+    #   并用 ② 反查「存在于部分票、但未进 ①」的日期 → 整日系统性缺失，P0。
     goal = sorted([d for d, c in day_cnt.items() if c > len(files) * 0.9])
+    severe_days = []   # 整日系统性缺失（trading day, 但多数票没有）
+    try:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from trade_calendar import is_trading_day as _is_td
+    except Exception:
+        _is_td = None
+    if goal and _is_td is not None:
+        _all_dates = sorted(day_cnt.keys())
+        _lo, _hi = goal[0], goal[-1]
+        for d in _all_dates:
+            if d in goal or not (_lo <= d <= _hi):
+                continue
+            try:
+                if _is_td(pd.Timestamp(d).date()):
+                    severe_days.append({"日期": d, "覆盖票数": day_cnt[d],
+                                        "覆盖率%": round(day_cnt[d] / len(files) * 100, 1)})
+            except Exception:
+                continue
+    # 整日缺失的交易日必须并入基准，否则逐票缺日判定也看不见它
+    if severe_days:
+        goal = sorted(set(goal) | {x["日期"] for x in severe_days})
 
     # ---------- 3. 假K线：零成交量（先算，供缺日分级用） ----------
     fake = []
@@ -194,10 +223,18 @@ def main():
     # P0 = 会让今日/本周统计口径直接失真的问题：近期缺日、台账取价越界/无K线、
     #      重复日期、非正价、重复成交。
     # P1 = 需人工判性质但不阻塞统计：历史缺日（多为停牌）、零量行（多为停牌）。
-    p0 = (len(gaps_recent) + len(led_issues) + len(dup) + len(badpx) + len(dups))
+    # 2026-11-06：整日系统性缺失直接 P0（数据源/跑批整段断档，比单票缺日严重）
+    p0 = (len(gaps_recent) + len(led_issues) + len(dup) + len(badpx) + len(dups)
+          + len(severe_days))
     print(f"== K线体检 ==  文件{len(files)}  基准交易日{len(goal)}"
           f"  ({goal[0] if goal else '-'} ~ {goal[-1] if goal else '-'})")
     print(f"  重复日期 {len(dup)}  乱序 {len(unsorted)}  非正价 {len(badpx)}")
+    if severe_days:
+        print(f"  ⛔ 整日系统性缺失 {len(severe_days)} 个交易日（P0·多数票无当日K线）")
+        for x in severe_days:
+            print(f"    {x['日期']}  仅{x['覆盖票数']}只有数据（覆盖{x['覆盖率%']}%）")
+    else:
+        print("  整日系统性缺失 0")
     print(f"  近期缺日票 {len(gaps_recent)}（近{args.recent}交易日，P0）")
     for g in gaps_recent[:20]:
         print(f"    {g['代码']} 缺{g['缺失数']}日 近期缺{g['近期缺失']}")
@@ -220,6 +257,7 @@ def main():
         Path(args.json).write_text(json.dumps({
             "files": len(files), "benchmark_days": goal,
             "gaps": gaps, "gaps_recent": gaps_recent, "gaps_old": gaps_old,
+            "severe_days": severe_days,
             "fake_volume": fake, "ledger_issues": led_issues,
             "dup_dates": dup, "unsorted": unsorted, "bad_px": badpx,
             "dup_trades": dups, "p0": p0,

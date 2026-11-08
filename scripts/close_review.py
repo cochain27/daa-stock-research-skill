@@ -462,20 +462,38 @@ def _track_watch_pool(today, lookback_days=10):
         del by_code[code]
 
     # 2026-09-30：按"入池段"切分（同一票失效后重新入池 = 新一段，天数重新计）
+    # 2026-11-06 P0 修复（重复入账）：段切分后**逐段**剔除已失效段。
+    #   旧逻辑只在整组层面判「最新一条是否已失效」，一旦某票失效后重新入池，
+    #   旧段的"已失效"就不再是最新行 → 整组不剔除 → 旧段照常参与判定，
+    #   而旧段行上残留 已触发=1/触发价/触发日，会再次走进「已触发」分支，
+    #   把同一笔 (代码, 触发日) 重新登记进低位触发台账 → 重复计笔数、重复进净值。
+    #   实例：通源石油 10-20入池→10-22触发→10-26破MA5了结，11-02重新入池，
+    #        11-03 旧段复活二次登记（仍用 8.83/10-22），11-06 再按 8.83 止损 -9.51%。
+    #   修法：段内最新行状态为「已失效」→ 该段终结，不参与判定/不登记。
     _segments = []   # [(code, [rows...]), ...]
+    _dead_segments = 0
     for code, rs in by_code.items():
         rs_sorted = sorted(rs, key=lambda r: r["日期"])
+        _code_segs = []
         cur_seg = [rs_sorted[0]]
         for r in rs_sorted[1:]:
             # 相邻入池记录间隔 > 5 交易日 → 视为新一段（旧段必已 T+5 超时失效）
             prev_d = cur_seg[-1]["日期"]
             gap = len([d for d in _trade_days if prev_d < d <= r["日期"]])
             if gap > _TG_TIMEOUT_DAYS_SAFE:
-                _segments.append((code, cur_seg))
+                _code_segs.append(cur_seg)
                 cur_seg = [r]
             else:
                 cur_seg.append(r)
-        _segments.append((code, cur_seg))
+        _code_segs.append(cur_seg)
+        for seg in _code_segs:
+            # 段级剔除：该段最后一行已标「已失效」→ 段已终结（未触发超时 / 触及止损）
+            if seg[-1].get("状态", "").strip() == "已失效":
+                _dead_segments += 1
+                continue
+            _segments.append((code, seg))
+    if _dead_segments:
+        print(f"[低位追踪] 跳过 {_dead_segments} 个已终结的入池段（防重复登记）")
 
     # 批量拉今日现价
     codes = list({s[0] for s in _segments})

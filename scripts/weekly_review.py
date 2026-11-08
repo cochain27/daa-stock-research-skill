@@ -153,8 +153,12 @@ def warm_replay(sig_date, code, max_hold=5, stop=-8.0, name=""):
         else:
             return None  # 未到期/数据不足，不计结算
     ret = (exit_px / entry - 1) * 100
+    # 2026-11-06 修复跨周漏计：返回结算日，供周报按「结算日」归属窗口。
+    # 原缺陷：窗口按信号日过滤，信号日在上周、T+5 到期落在本周的信号两份周报都不计
+    # （博源化工 10-29 / 智飞生物 10-30 均 T+5 到期于本周，两块周报都记"未到期"）。
     return {"信号日": sig_date, "代码": code, "名称": name, "介入": entry,
-            "收益%": ret, "结果": exit_reason}
+            "收益%": ret, "结果": exit_reason,
+            "结算日": dates[exit_idx] if exit_idx is not None and exit_idx < len(dates) else ""}
 
 
 def warm_signals():
@@ -304,18 +308,41 @@ def main():
         ln, lwr, lavg, lpl = 0, None, None, None
 
     # 3) 初动：笔记本流水 → 本地 K 线 T+5 重放
+    # 2026-11-06 修复跨周漏计：口径由「信号日归属」改为「**结算日归属**」（与短线/趋势一致）。
+    # 原缺陷：窗口按信号日过滤，T+5 到期落在本周但信号日在上周的信号，本周与上周两块周报
+    # 都会记成「未到期」→ 永久漏计（博源化工 10-29、智飞生物 10-30 本周双双 T+5 到期 +10% 被吞）。
     sigs = warm_signals()
+    _replay_cache = {}
+
+    def _rp(s):
+        key = (s["信号日"], s["代码"])
+        if key not in _replay_cache:
+            r = warm_replay(s["信号日"], s["代码"], name=s.get("名称", ""))
+            if r:
+                r["名称"] = s.get("名称", "")
+            _replay_cache[key] = r
+        return _replay_cache[key]
+
     if args.all:
         sigs_win = sigs
+        wdetail = [r for r in (_rp(s) for s in sigs) if r]
+        w_cross = []
     else:
+        # 往前多取 15 个自然日（>= T+5 窗口 + 周末），保证跨周结算信号被算进来
+        _lb = (start - timedelta(days=15)).isoformat()
+        _cand = [s for s in sigs if _lb <= s["信号日"] <= end.isoformat()]
+        wdetail, w_cross = [], []
+        for s in _cand:
+            r = _rp(s)
+            if not r:
+                continue
+            if w_lo <= r.get("结算日", "") <= end.isoformat():
+                wdetail.append(r)
+                if s["信号日"] < w_lo:
+                    w_cross.append(r)  # 信号日在上周、结算落在本周
+        # 明细表仍按信号日列本周新信号；上周信号但本周结算的另段列出
         sigs_win = [s for s in sigs if w_lo <= s["信号日"] <= end.isoformat()]
-    wn, wwr, wavg, wpl, wdetail = 0, None, None, None, []
-    name_of = {s["代码"]: s["名称"] for s in sigs}
-    for s in sigs_win:
-        r = warm_replay(s["信号日"], s["代码"], name=s.get("名称", ""))
-        if r:
-            r["名称"] = name_of.get(s["代码"], "")
-            wdetail.append(r)
+    wn, wwr, wavg, wpl = 0, None, None, None
     wn = len(wdetail)
     if wn:
         wret = [r["收益%"] for r in wdetail]
@@ -426,13 +453,24 @@ def main():
         L.append("| 信号日 | 代码 | 名称 | 介入价(T+1开盘) | T+5收益% | 结果 |")
         L.append("|---|---|---|---|---|---|")
         for s in sigs_win:
-            r = warm_replay(s["信号日"], s["代码"], name=s.get("名称", ""))
+            r = _rp(s)
             if r:
-                L.append(f"| {r['信号日']} | {r['代码']} | {r['名称']} | {r['介入']:.2f} | {r['收益%']:+.2f} | {r['结果']} |")
+                _tag = r["结果"]
+                if not (w_lo is None or w_lo <= r.get("结算日", "") <= end.isoformat()):
+                    _tag += f"（结算日 {r.get('结算日','')}，下周计）"
+                L.append(f"| {r['信号日']} | {r['代码']} | {r['名称']} | {r['介入']:.2f} | {r['收益%']:+.2f} | {_tag} |")
             else:
                 L.append(f"| {s['信号日']} | {s['代码']} | {s['名称']} | {s['现价']} | — | ⏳ 未到期/持有中 |")
     else:
         L.append("本周无新信号（或窗口内信号不足）。")
+    # 2026-11-06 新增：跨周结算段。信号日在上周、结算（T+5到期/破MA5/硬止损）落在本周的信号，
+    # 按结算日归属计入本周统计，此处单列，避免与「本周新信号」混读。
+    if w_cross:
+        L.append("\n**跨周结算（信号日在上周、结算落在本周，按结算日归属计入本节统计）**\n")
+        L.append("| 信号日 | 代码 | 名称 | 介入价(T+1开盘) | 结算日 | 收益% | 结果 |")
+        L.append("|---|---|---|---|---|---|---|")
+        for r in sorted(w_cross, key=lambda x: x["结算日"]):
+            L.append(f"| {r['信号日']} | {r['代码']} | {r['名称']} | {r['介入']:.2f} | {r['结算日']} | {r['收益%']:+.2f} | {r['结果']} |")
 
     L.append("\n## 四、异常与提示\n")
     notes = []
@@ -475,20 +513,35 @@ def main():
             "→ **教训：\"截断漏票\"与\"T-1 K线错位\"是两个独立 bug，修一个不能推另一个也已修好；"
             "而\"闸门休战\"是第三种 0，三者不可混为一谈。**")
     if wn < 3:
-        notes.append(f"初动池窗口信号 {wn} 条（T+5 未走完的不计结算）；初动是 09-20 才升级的正式策略，样本积累中。")
+        _cross_txt = ""
+        if w_cross:
+            _cross_txt = (f"其中 {len(w_cross)} 笔为跨周结算（信号日在上周、T+5 到期落在本周："
+                          + "、".join(f"{r['名称']} {r['收益%']:+.2f}%" for r in w_cross)
+                          + f"，合计贡献均值 {sum(r['收益%'] for r in w_cross)/len(w_cross):+.2f}%）；"
+                          "按结算日归属计入本周，否则会永久漏计。")
+        notes.append(f"初动池本周结算 {wn} 条（T+5 未走完的不计结算）。{_cross_txt}"
+                     "初动是 09-20 才升级的正式策略，样本积累中。")
     if wpl is not None and wpl > 4:
         notes.append("初动盈亏比高于基线 3.07：若为小样本请忽略；连续4周高于4.0 再考虑上调基线预期。")
-    # 低位触发净值（唯一正收益池，单独披露）
+    # 低位触发净值（单独披露）
+    # 2026-11-06 修正：原固定文案「本周唯一正收益池」是写死的，该池本周 0 笔结算时
+    #   仍会输出，与本表「低位触发 0 笔」自相矛盾。改为按当周结算笔数条件化表述。
     try:
         import sys as _sys
         _sys.path.insert(0, str(BASE / "scripts"))
         from low_pos_tracker import stats as _lp_stats
         _lps = _lp_stats().get("虚拟净值", {})
         if _lps:
+            _lpw = ln or 0
+            _lead = ""
+            if _lpw:
+                _lead = "（本周有结算，四池合计口径不应只看前三池）"
+            else:
+                _lead = "（本周该池 0 笔结算，净值为累计口径，勿与本表当周笔数混读）"
             notes.append(
                 f"低位触发虚拟净值 {_lps.get('净值')}（累计 {_lps.get('累计收益率')}%，"
                 f"已实现 {_lps.get('已实现盈亏')}，浮动 {_lps.get('浮动盈亏')}，"
-                f"持仓 {_lps.get('持仓笔数')} 笔）；**本周唯一正收益池**，四池合计口径不应只看前三池。")
+                f"持仓 {_lps.get('持仓笔数')} 笔）{_lead}。")
     except Exception as _e:
         notes.append(f"低位触发净值读取失败：{_e}")
     # 2026-10-23：初动池漂移归因已闭环——三个候选改进（情绪分闸门 / pos60 下限 / 市场广度闸门）
