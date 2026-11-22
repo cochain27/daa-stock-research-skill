@@ -226,7 +226,7 @@ LOW_POS_ENTRY_WATCH_TIMEOUT_DAYS = 5       # 时间止损：入池 T+5 交易日
 LOW_POS_ENTRY_FIRED_EXEMPT_TIMEOUT = True  # 触发后豁免 T+5 时间止损（总开关）
 LOW_POS_ENTRY_FIRED_TP_HALF = 0.15         # 触发后止盈①：浮盈 ≥+15% 减半仓（落袋半仓，余仓续持）
 LOW_POS_ENTRY_FIRED_TP_FULL = 0.25         # 触发后止盈②：浮盈 ≥+25% 清仓（或按破位规则续持，见下）
-LOW_POS_ENTRY_FIRED_TRAIL_MA = 5           # 触发后移动止盈：收盘破 MA5 → 次日开盘离场
+LOW_POS_ENTRY_FIRED_TRAIL_MA = 5           # 触发后移动止盈：收盘破 MA5 → 实际按【当日收盘价】结算（2026-11-20 实测 12/12 笔，注释原写"次日开盘"与实现不符）
 LOW_POS_ENTRY_FIRED_MAX_HOLD = 30          # 触发后最长持有 T+30 交易日（含触发日，2026-10-20 20→30），到期自动离场
 LOW_POS_ENTRY_FIRED_STOP = -0.08           # 触发后止损 -8%（相对触发价，与标准蓄势止损一致）
 # ⑫ 近期超卖路径：2026-09-12 数据补充 → 保留但收紧：

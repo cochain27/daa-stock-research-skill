@@ -30,6 +30,11 @@ except ImportError:
 BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / "data"
 PUSH = BASE / "05_每日推送"
+sys.path.insert(0, str(BASE / "scripts"))
+try:
+    from config import VIRTUAL_TRADE_AMOUNT
+except Exception:      # 参数缺失时不阻塞周报，退回等权
+    VIRTUAL_TRADE_AMOUNT = 10_000
 NB_FILES = {
     "趋势": DATA / "笔记本" / "策略笔记本_右侧趋势池.md",
     "短线": DATA / "笔记本" / "策略笔记本_短线激进池.md",
@@ -197,6 +202,94 @@ def stats_of(items):
     return n, wr, avg, pl
 
 
+def stats_weighted(events):
+    """events: [(收益%, 仓位权重)] → (当量笔数, 胜率%, 加权均值%, 盈亏比)。
+
+    2026-11-13 新增：短/趋势池此前按「结算事件」等权统计，半仓减半被当成整笔，
+    与低位触发池（10-30 已改仓位当量）口径不一致 → 同一份报表两套分母。
+    典型失真：宁波华翔 +6.97% 是**半仓**结算，等权计入会把 0.5 仓的收益当 1 仓。
+    """
+    if not events:
+        return 0, None, None, None
+    tw = sum(w for _, w in events)
+    if tw <= 0:
+        return 0, None, None, None
+    wr = sum(w for r, w in events if r > 0) / tw * 100
+    avg = sum(r * w for r, w in events) / tw
+    _win = [(r, w) for r, w in events if r > 0]
+    _los = [(r, w) for r, w in events if r <= 0]
+    pl = None
+    if _win and _los:
+        _ww = sum(w for _, w in _win)
+        _lw = sum(w for _, w in _los)
+        if _ww and _lw:
+            pl = (sum(r * w for r, w in _win) / _ww) / abs(sum(r * w for r, w in _los) / _lw)
+    return tw, wr, avg, pl
+
+
+def pos_weight(way):
+    """了结方式 → 仓位当量。半仓（止盈1减半/50%仓）记 0.5，其余 1.0。"""
+    w = str(way or "")
+    return 0.5 if ("减半" in w or "50%仓" in w) else 1.0
+
+
+def event_weight(rec):
+    """结算事件的**真实仓位当量**，优先由金额反推，无法反推再按了结方式兜底。
+
+    2026-11-13 新增：`虚拟交易.csv` 的 `已实现盈亏` 本身就是按剩余仓位折算的金额，
+    所以 当量 = 已实现盈亏 / (单笔虚拟金额 × 收益率)。实测校验：
+      九阳 11-09  594 / (10000×11.87%) = 0.500  ← 减半后的余仓
+      华翔 11-10  349 / (10000×6.97%)  = 0.501  ← 减半
+      华翔 11-12  108 / (10000×2.15%)  = 0.502  ← 余仓
+    只按「方式里有没有『减半』字样」判断会漏掉**余仓那笔**（方式是"技术面破坏离场"，
+    不含"减半"，但仓位只剩 0.5）。
+    """
+    ret = _num(rec.get("浮动盈亏%"))
+    pnl = _num(rec.get("已实现盈亏"))
+    if ret and pnl is not None and abs(ret) > 1e-9:
+        w = abs(pnl) / (VIRTUAL_TRADE_AMOUNT * abs(ret) / 100)
+        if 0.05 < w <= 1.5:      # 合理区间内才采信
+            return round(w, 3)
+    return pos_weight(rec.get("了结方式"))
+
+
+def _trade_key(r):
+    return (str(r.get("代码", "")).strip().zfill(6), (r.get("虚拟建仓日") or "")[:10])
+
+
+def bundle_trades(all_recs, window_recs):
+    """把一个信号的**多次分批结算**聚成「一笔完整交易」，返回整仓收益% 列表。
+
+    2026-11-13 新增（本次口径核心）：原实现把分批止盈的每一笔当成独立事件统计，
+    导致「一笔交易」被拆成 2~3 行，胜率/均值都被事件数而非交易数支配。
+    例：九阳 11-06 减半 +7.59% + 11-09 到期 +11.87% → 整仓 **+9.73%**（973 元/1 万）；
+        华翔 11-10 减半 +6.97% + 11-12 技术离场 +2.15% → 整仓 **+4.57%**（457 元/1 万）。
+    按整仓口径，本周短线是 **2 笔**（不是 3 笔），与回测「一笔=一个信号」对齐。
+
+    关键：**哪些交易计入**由 window_recs（窗口内有结算的信号）决定，
+    但**收益聚合必须用 all_recs 的全部分批**——否则跨周的那一半会被漏掉
+    （九阳 11-06 的半仓在上周窗口内，只取本周事件会算出 11.87% 而非 9.73%）。
+    """
+    keys, agg, order = set(), {}, []
+    for r in window_recs:
+        if _num(r.get("浮动盈亏%")) is not None:
+            keys.add(_trade_key(r))
+    for r in all_recs:
+        k = _trade_key(r)
+        if k not in keys:
+            continue
+        ret = _num(r.get("浮动盈亏%"))
+        if ret is None:
+            continue
+        w = event_weight(r)
+        if k not in agg:
+            agg[k] = [0.0, 0.0]
+            order.append(k)
+        agg[k][0] += ret * w
+        agg[k][1] += w
+    return [agg[k][0] / agg[k][1] for k in order if agg[k][1] > 0]
+
+
 def fmt_pct(v, nd=1):
     return "—" if v is None else f"{v:.{nd}f}%"
 
@@ -223,8 +316,10 @@ def main():
         short_win = short_closed
     else:
         short_win = [r for r in short_closed if w_lo <= (r.get("虚拟了结日") or "") <= end.isoformat()]
-    short_ret = [_num(r.get("浮动盈亏%")) for r in short_win]
-    short_ret = [x for x in short_ret if x is not None]
+    # 2026-11-13 修复（口径统一）：先按「信号」聚成整仓收益，再统计。
+    # 旧实现按结算事件等权 → 半仓/余仓被当整笔（华翔 +6.97% 半仓计入整仓），
+    # 且一笔分批止盈被拆成 2~3 行，笔数与胜率被事件数支配，与回测「一笔=一个信号」不符。
+    short_ret = bundle_trades(short_closed, short_win) if not args.all else bundle_trades(short_closed, short_closed)
     sn, swr, savg, spl = stats_of(short_ret)
 
     # 2) 趋势：台账已了结（虚拟盘通常不单独记趋势）
@@ -268,7 +363,7 @@ def main():
             if code6 in _settled_this_week:
                 low_closed.append(r)   # 半仓已结算、余仓持有
                 continue
-            if fired and not (w_lo <= fired <= end.isoformat()):
+            if fired and w_lo and not (w_lo <= fired <= end.isoformat()):
                 continue
             low_hold.append(r)
     # 2026-10-23 修复：原口径用「最高收益%」(峰值) 当结算收益，把昂利康 +1.31% 的
@@ -286,7 +381,9 @@ def main():
         if ret is None:
             continue
         way = (t.get("了结方式") or "")
-        w = 0.5 if ("减半" in way or "50%仓" in way) else 1.0
+        # 2026-11-13：改用 event_weight（金额反推），原来只看方式里有没有"减半"，
+        # 漏掉「减半后的余仓那笔」（麦迪 11-13 +6.30% 实为 0.5 仓，却按 1.0 计）。
+        w = event_weight(t)
         low_events.append((ret, w))
     if low_events:
         _w = sum(w for _, w in low_events)
@@ -354,7 +451,9 @@ def main():
     L = []
     L.append(f"# 📊 策略周报 {end.isoformat()}")
     L.append(f"\n> 统计窗口：{w_lo or start.isoformat()} ~ {end.isoformat()}（{'全量' if args.all else '左开右闭，周与周不重叠'}）｜生成：{datetime.now():%Y-%m-%d %H:%M}")
-    L.append("> 口径：短线/趋势=已了结结算（虚拟盘+台账）；初动=信号级本地K线T+5重放（V2规则，近似口径）。基线见 docs/策略台账_2026-09-20.md。")
+    L.append("> 口径：短线/趋势=已了结结算（虚拟盘+台账，**一笔=一个信号**，分批止盈/半仓按仓位当量合并为整仓收益）；"
+             "低位触发=结算事件按仓位当量加权（半仓记0.5笔）；初动=信号级本地K线T+5重放（V2规则，近似口径）。"
+             "基线见 docs/策略台账_2026-09-20.md。")
     L.append("\n## 一、四池周度表现 vs 基线\n")
     L.append("| 池 | 本周笔数 | 胜率 | 均值 | 盈亏比 | 基线(胜率/均值/盈亏比) | 判定 |")
     L.append("|---|---|---|---|---|---|---|")
@@ -377,7 +476,7 @@ def main():
                 drift.append(f"盈亏比{'↑' if r > 0 else '↓'}{abs(r):.0f}%")
         return ("⚠️ 漂移：" + "、".join(drift)) if drift else "✅ 在基线内"
 
-    L.append(f"| 短线激进 | {sn} | {fmt_pct(swr)} | {fmt_pct(savg, 2)} | {('—' if spl is None else f'{spl:.2f}')} | {BASELINE['短线']['胜率%']}%/{BASELINE['短线']['均值%']}%/{BASELINE['短线']['盈亏比']} | {judge('短线', sn, swr, savg, spl, BASELINE['短线'])} |")
+    L.append(f"| 短线激进 | {sn:g} | {fmt_pct(swr)} | {fmt_pct(savg, 2)} | {('—' if spl is None else f'{spl:.2f}')} | {BASELINE['短线']['胜率%']}%/{BASELINE['短线']['均值%']}%/{BASELINE['短线']['盈亏比']} | {judge('短线', sn, swr, savg, spl, BASELINE['短线'])} |")
     L.append(f"| 右侧趋势 | {tn} | {fmt_pct(twr)} | {fmt_pct(tavg, 2)} | {('—' if tpl is None else f'{tpl:.2f}')} | {BASELINE['趋势']['胜率%']}%/{BASELINE['趋势']['均值%']}%/{BASELINE['趋势']['盈亏比']} | {judge('趋势', tn, twr, tavg, tpl, BASELINE['趋势'])} |")
     L.append(f"| 温和放量初动 | {wn} | {fmt_pct(wwr)} | {fmt_pct(wavg, 2)} | {('—' if wpl is None else f'{wpl:.2f}')} | {BASELINE['初动']['胜率%']}%/{BASELINE['初动']['均值%']}%/{BASELINE['初动']['盈亏比']} | {judge('初动', wn, wwr, wavg, wpl, BASELINE['初动'])} |")
     # 2026-10-30 修复：低位触发池 10-08 才实盘化，**没有回测基线**。
@@ -389,11 +488,27 @@ def main():
 
     L.append("\n## 二、本周已了结明细\n")
     if short_win:
-        L.append("**短线激进**")
-        L.append("| 建仓日 | 代码 | 名称 | 了结日 | 方式 | 收益% |")
+        # 2026-11-13：明细与统计同口径——按「信号」一行，分批结算合并显示整仓收益。
+        L.append("**短线激进**（一笔=一个信号，分批结算合并为整仓收益）")
+        L.append("| 建仓日 | 代码 | 名称 | 了结日 | 分批明细 | 整仓收益% |")
         L.append("|---|---|---|---|---|---|")
+        _sk, _sagg = set(), {}
         for r in short_win:
-            L.append(f"| {r.get('虚拟建仓日','')} | {r.get('代码','')} | {r.get('名称','')} | {r.get('虚拟了结日','')} | {r.get('了结方式','')} | {r.get('浮动盈亏%','')} |")
+            _sk.add(_trade_key(r))
+        for r in short_closed:
+            _k = _trade_key(r)
+            if _k in _sk:
+                _sagg.setdefault(_k, []).append(r)
+        for _k in list(dict.fromkeys([_trade_key(r) for r in short_win])):
+            _rows = _sagg.get(_k, [])
+            if not _rows:
+                continue
+            _parts = "；".join(f"{(_num(t.get('浮动盈亏%')) or 0):+.2f}%(w{event_weight(t):.2f}) {t.get('虚拟了结日','')}" for t in _rows)
+            _num_ = sum((_num(t.get('浮动盈亏%')) or 0) * event_weight(t) for t in _rows)
+            _den = sum(event_weight(t) for t in _rows)
+            _whole = _num_ / _den if _den else 0
+            _last = max((t.get('虚拟了结日') or '') for t in _rows)
+            L.append(f"| {_rows[0].get('虚拟建仓日','')} | {_k[0]} | {_rows[0].get('名称','')} | {_last} | {_parts} | {_whole:+.2f}% |")
     else:
         L.append("短线：本周无已了结。")
     if trend_win:
@@ -493,12 +608,34 @@ def main():
                 f"若实际按收盘口径执行则该笔不计止损。V2 规则明定盘中硬止损，周报以规则为准。")
     if sn < 3:
         notes.append(f"短线样本仅 {sn} 笔，判定不具统计意义；继续积累。")
+    if sn == 0:
+        # 2026-11-20：三池同时 0 笔时，必须显式区分「闸门休战」/「漏斗收敛」/「链路故障」，
+        #   否则极易被读成策略失效。此处现场读闸门状态，写进产物（结论写脚本，不手改 md）。
+        _sg = "（闸门状态读取失败，需现场核对）"
+        try:
+            from market_analysis import shortline_gate
+            _ok, _why = shortline_gate()
+            _sg = f"`shortline_gate()` 当前={'开闸' if _ok else '关闸'}：{_why}"
+        except Exception:
+            pass
+        notes.append(f"**短线池本周 0 结算、0 新开**：{_sg}。关闸即设计性休战，非筛选器故障；"
+                     "样本 0 笔，不对基线做漂移判定。")
     if tn < 3:
         notes.append(f"趋势池已了结样本 {tn} 笔；趋势持仓周期 2-4 周，周报窗口内常无结算属正常。")
     # 2026-10-23：趋势池连续 2 周 0 出票已定性为筛选器 bug（head(100) 按换手率截断漏票），
     #   根因与修复见 docs/策略台账_2026-09-20.md 与踩坑日记同日条目。此处每次生成时提示，
     #   避免被历史周报的旧结论反复误读成"阈值过严/市场无标的"。
     if tn == 0:
+        # 2026-11-20：原③写死「今日温度 33<55」，本周实际 27，与事实冲突。
+        #   改为生成时点动态读取温度与闸门阈值；读不到则不写具体数字，避免旧文案误导。
+        _gate_txt = "（生成时点温度/%s 阈值需现场核对）" % "闸门"
+        try:
+            from market_analysis import calc_market_temperature
+            from config import TREND_TEMP_MIN as _T_MIN
+            _t_now, _ = calc_market_temperature()
+            _gate_txt = f"（生成时点温度 {_t_now:.0f}，闸门阈值 {_T_MIN}）"
+        except Exception:
+            pass
         notes.append(
             "**趋势池 0 结算已定性为筛选器两根因，均已修（非\"无合格标的\"，也非阈值过严）**："
             "① `cand = df.head(100)` 按**换手率**降序截断，合格趋势票排名 139~944 位，100% 在截断线外 → "
@@ -508,7 +645,8 @@ def main():
             "T-1 那天既没突破也没放量，必然双杀。已加 `_patch_today_bar()`：用本地 `data/klines` 的 T 日行补齐 hist，"
             "使指标与当日涨幅同基准。实测 10-30 修复前 `pick_trend_stocks` 返回 []，修复后重跑出 603027 千禾味业、"
             "600763 通策医疗（均横盘突破+MA多头+MACD水上+放量2.4~2.6倍）。"
-            "③ **注意区分两种 0**：线上晨报趋势池为空也可能是 `trend_gate()` 温度闸门休战（今日温度 33<55 判\"低温期趋势期望为负\"），"
+            "③ **注意区分两种 0**：线上晨报趋势池为空也可能是 `trend_gate()` 温度闸门休战"
+            + _gate_txt + " 判\"低温期趋势期望为负\"，"
             "属设计行为不是 bug；排查时先看闸门状态再怀疑筛选器。"
             "→ **教训：\"截断漏票\"与\"T-1 K线错位\"是两个独立 bug，修一个不能推另一个也已修好；"
             "而\"闸门休战\"是第三种 0，三者不可混为一谈。**")
@@ -521,6 +659,11 @@ def main():
                           "按结算日归属计入本周，否则会永久漏计。")
         notes.append(f"初动池本周结算 {wn} 条（T+5 未走完的不计结算）。{_cross_txt}"
                      "初动是 09-20 才升级的正式策略，样本积累中。")
+    if wn == 0:
+        notes.append("**初动池本周 0 结算**：若同时「本周无新信号」，属弱市缩量下量比（1.3~2.5）与"
+                     "蓄势（10日振幅/量能比）/周线上扬条件叠加的漏斗收敛，非链路故障——"
+                     "排查顺序：先看日跟踪表有无信号，再看 `warm_start_entry` 漏斗卡在哪一格，最后才查 K 线/数据。"
+                     "0 笔不做漂移判定。")
     if wpl is not None and wpl > 4:
         notes.append("初动盈亏比高于基线 3.07：若为小样本请忽略；连续4周高于4.0 再考虑上调基线预期。")
     # 低位触发净值（单独披露）

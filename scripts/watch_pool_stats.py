@@ -54,10 +54,13 @@ def _load_klines(code):
         if p.exists():
             try:
                 out = {}
-                with p.open(encoding="utf-8") as f:
+                with p.open(encoding="utf-8-sig") as f:
                     for r in csv.DictReader(f):
+                        # 本地缓存列名为 symbol,date,open,last,high,low,volume,amount
+                        # 2026-11-20 修复：原只认「收盘/close」，漏了本地实际的 last → 静默回退在线源（只到 T-1），
+                        # 导致当日/前一日入池票被判「无 T+1 数据」，T+1 胜率被系统性低估。
                         d = r.get("日期") or r.get("date")
-                        c = r.get("收盘") or r.get("close")
+                        c = r.get("收盘") or r.get("close") or r.get("last")
                         if d and c:
                             try:
                                 out[str(d)[:10]] = float(c)
